@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Forex Sessions Monitor</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <header class="border-b border-slate-800 bg-gradient-to-b from-slate-950 to-slate-900">
+    <div class="max-w-6xl mx-auto px-6 py-8">
+      <div class="flex items-start justify-between gap-6">
+        <div>
+          <h1 class="text-2xl md:text-3xl font-extrabold tracking-tight">
+            Forex Sessions Monitor
+          </h1>
+          <p class="text-slate-400 mt-1 text-sm">
+            Base: <span class="font-semibold text-slate-200">España (Europe/Madrid)</span>.
+            Sin precios. Sesiones + “¿es buen momento?”.
+          </p>
+        </div>
+
+        <div class="text-right">
+          <div class="text-xs text-slate-400">Ahora (España)</div>
+          <div id="clockBase" class="text-xl font-bold tabular-nums">--:--:--</div>
+
+          <div id="qualityBadge" class="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full border border-slate-700 bg-slate-900 text-sm">
+            <span id="qualityIcon">⏳</span>
+            <span id="qualityText" class="font-semibold">Calculando…</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Timeline -->
+      <div class="mt-6">
+        <div class="flex items-center justify-between">
+          <div class="text-sm font-semibold text-slate-200">Timeline (España)</div>
+          <div class="text-xs text-slate-400">24h · calidad + sesiones · marcador “AHORA”</div>
+        </div>
+
+        <div class="mt-3 relative">
+          <div id="timelineStack" class="rounded-2xl overflow-hidden border border-slate-800 bg-slate-900"></div>
+
+          <!-- Now marker (overlay across all rows) -->
+          <div id="nowMarker" class="absolute top-0 bottom-0 w-[2px] bg-white/80 pointer-events-none">
+            <div class="absolute -top-7 left-1/2 -translate-x-1/2 text-[10px] text-slate-200 bg-slate-900 border border-slate-700 px-2 py-1 rounded-full">
+              AHORA
+            </div>
+          </div>
+
+          <div class="mt-2 flex justify-between text-[11px] text-slate-400 tabular-nums">
+            <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-6 py-8">
+    <!-- Pair filters -->
+    <section class="mb-6">
+      <div class="flex items-center justify-between gap-4">
+        <h2 class="text-lg font-bold">Pares</h2>
+        <div class="flex items-center gap-2">
+          <button id="selectAllBtn" class="text-xs px-3 py-2 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 transition">
+            Seleccionar todos
+          </button>
+          <button id="clearAllBtn" class="text-xs px-3 py-2 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 transition">
+            Quitar todos
+          </button>
+        </div>
+      </div>
+      <div id="pairFilters" class="mt-3 flex flex-wrap gap-2"></div>
+    </section>
+
+    <!-- Cards -->
+    <section id="pairsGrid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></section>
+
+    <footer class="mt-10 text-xs text-slate-500">
+      Nota: las “sesiones por plaza” usan un horario típico (configurable). Si quieres festivos/horarios exactos por mercado: se puede, pero ya no es “solo HTML” 🙂
+    </footer>
+  </main>
+
+<script>
+/**
+ * =========================
+ * CONFIG (editable a futuro)
+ * =========================
+ */
+const CONFIG = {
+  baseTZ: "Europe/Madrid",
+
+  // Horario típico por plaza (hora local)
+  marketSessions: {
+    LONDON:  { tz: "Europe/London",       start: "08:00", end: "17:00" },
+    NEWYORK: { tz: "America/New_York",    start: "08:00", end: "17:00" },
+    TOKYO:   { tz: "Asia/Tokyo",          start: "09:00", end: "18:00" },
+    SYDNEY:  { tz: "Australia/Sydney",    start: "08:00", end: "17:00" },
+  },
+
+  pairs: [
+    { symbol: "EURUSD", markets: ["LONDON", "NEWYORK"] },
+    { symbol: "GBPUSD", markets: ["LONDON", "NEWYORK"] },
+    { symbol: "USDJPY", markets: ["TOKYO", "NEWYORK"] },
+    { symbol: "USDCAD", markets: ["NEWYORK", "LONDON"] },
+    { symbol: "USDCHF", markets: ["LONDON", "NEWYORK"] },
+    { symbol: "AUDUSD", markets: ["SYDNEY", "TOKYO", "LONDON", "NEWYORK"] },
+  ],
+
+  // Franjas en hora España (Europe/Madrid)
+  qualityWindows: [
+    { start:"00:00", end:"02:00", icon:"❌", label:"Liquidez baja (spreads feos)" },
+    { start:"02:00", end:"04:00", icon:"🟢", label:"Mejor tramo asiático (AUD / rangos limpios)" },
+    { start:"08:00", end:"10:00", icon:"🟢", label:"Apertura Londres (cuidado barridas)" },
+    { start:"10:00", end:"12:00", icon:"🟡", label:"Más técnico, menos impulso" },
+    { start:"14:00", end:"17:00", icon:"🔥🔥", label:"Mejor franja del día" },
+    { start:"17:00", end:"21:00", icon:"❌", label:"Volumen cayendo, errático" },
+    { start:"21:00", end:"24:00", icon:"☠️", label:"Spreads + fake moves + cansancio" },
+  ],
+};
+
+// Persistencia filtros
+const STORE_KEY = "forex_pairs_selected_v2";
+
+/**
+ * =========================
+ * Time helpers (DST-safe with Intl)
+ * =========================
+ */
+function fmtTimeInTZ(date, timeZone) {
+  const parts = new Intl.DateTimeFormat("es-ES", {
+    timeZone, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+  }).formatToParts(date);
+  const get = (t) => parts.find(p => p.type === t)?.value ?? "00";
+  return `${get("hour")}:${get("minute")}:${get("second")}`;
+}
+
+function getHMInTZ(date, timeZone) {
+  const parts = new Intl.DateTimeFormat("es-ES", {
+    timeZone, hour: "2-digit", minute: "2-digit", hour12: false
+  }).formatToParts(date);
+  const get = (t) => parts.find(p => p.type === t)?.value ?? "00";
+  return `${get("hour")}:${get("minute")}`;
+}
+
+function getYMDInTZ(date, timeZone) {
+  const parts = new Intl.DateTimeFormat("es-ES", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(date);
+  const get = (t) => parts.find(p => p.type === t)?.value ?? "00";
+  return { y: Number(get("year")), m: Number(get("month")), d: Number(get("day")) };
+}
+
+function hmToMinutes(hm) {
+  const [h, m] = hm.split(":").map(Number);
+  return (h * 60) + m;
+}
+
+function minutesToHM(mins) {
+  const m = ((mins % 1440) + 1440) % 1440;
+  const hh = String(Math.floor(m / 60)).padStart(2, "0");
+  const mm = String(m % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+// Parse GMT offset like "GMT+1", "GMT-05:00"
+function parseGMTOffsetToMinutes(gmt) {
+  // gmt like "GMT+1", "GMT+01:00", "GMT-5"
+  const m = gmt.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+  if (!m) return 0;
+  const sign = m[1] === "-" ? -1 : 1;
+  const hh = Number(m[2] || 0);
+  const mm = Number(m[3] || 0);
+  return sign * (hh * 60 + mm);
+}
+
+// Returns timezone offset minutes for a given timezone at a given instant
+function getOffsetMinutes(timeZone, date) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    timeZoneName: "shortOffset",
+    hour: "2-digit", minute: "2-digit", hour12: false
+  }).formatToParts(date);
+  const tzName = parts.find(p => p.type === "timeZoneName")?.value ?? "GMT+0";
+  return parseGMTOffsetToMinutes(tzName);
+}
+
+// Convert "local time in tz on that tz-date" -> UTC millis
+function zonedLocalToUtcMillis({y,m,d,hh,mm}, timeZone) {
+  // treat local time as if it were UTC, then subtract offset at that moment
+  const naiveUtc = Date.UTC(y, m - 1, d, hh, mm, 0);
+  const offsetMin = getOffsetMinutes(timeZone, new Date(naiveUtc));
+  return naiveUtc - offsetMin * 60 * 1000;
+}
+
+// Determine if market is open NOW (in its own tz), supports crossing midnight
+function isOpenNow(date, marketCfg) {
+  const nowHM = getHMInTZ(date, marketCfg.tz);
+  const nowM = hmToMinutes(nowHM);
+  const startM = hmToMinutes(marketCfg.start);
+  const endM = (marketCfg.end === "24:00") ? 1440 : hmToMinutes(marketCfg.end);
+
+  if (endM > startM) return nowM >= startM && nowM < endM;
+  return (nowM >= startM) || (nowM < endM);
+}
+
+// Quality window in base tz
+function getQualityForBase(date) {
+  const nowHM = getHMInTZ(date, CONFIG.baseTZ);
+  const nowM = hmToMinutes(nowHM);
+
+  for (const w of CONFIG.qualityWindows) {
+    const s = hmToMinutes(w.start);
+    const endM = (w.end === "24:00") ? 1440 : hmToMinutes(w.end);
+
+    if (endM > s) {
+      if (nowM >= s && nowM < endM) return w;
+    } else {
+      if (nowM >= s || nowM < endM) return w;
+    }
+  }
+  return { icon:"⏳", label:"Sin franja definida" };
+}
+
+function isBestWindow(q) {
+  return (q.icon || "").includes("🔥");
+}
+
+/**
+ * =========================
+ * Session conversion to base timeline (today)
+ * =========================
+ */
+function sessionInBaseMinutesForToday(date, marketKey) {
+  const mkt = CONFIG.marketSessions[marketKey];
+  const { y, m, d } = getYMDInTZ(date, mkt.tz);
+
+  const [sh, sm] = mkt.start.split(":").map(Number);
+  const [eh, em] = mkt.end.split(":").map(Number);
+
+  const startUtc = zonedLocalToUtcMillis({ y, m, d, hh: sh, mm: sm }, mkt.tz);
+  const endUtc   = zonedLocalToUtcMillis({ y, m, d, hh: eh, mm: em }, mkt.tz);
+
+  const startBaseHM = getHMInTZ(new Date(startUtc), CONFIG.baseTZ);
+  const endBaseHM   = getHMInTZ(new Date(endUtc), CONFIG.baseTZ);
+
+  let startBaseM = hmToMinutes(startBaseHM);
+  let endBaseM   = hmToMinutes(endBaseHM);
+
+  return { startBaseM, endBaseM, startBaseHM, endBaseHM };
+}
+
+// Returns one or two segments if crossing midnight on base timeline
+function segmentsFromBaseSession(startM, endM) {
+  if (endM > startM) return [{ s: startM, e: endM }];
+  // crosses midnight on base day
+  return [{ s: startM, e: 1440 }, { s: 0, e: endM }];
+}
+
+/**
+ * =========================
+ * UI rendering
+ * =========================
+ */
+function renderTimelineStack(selectedPairs) {
+  const stack = document.getElementById("timelineStack");
+  stack.innerHTML = "";
+
+  const date = new Date();
+
+  // Collect relevant markets from selected pairs
+  const selected = CONFIG.pairs.filter(p => selectedPairs.has(p.symbol));
+  const marketSet = new Set();
+  selected.forEach(p => p.markets.forEach(m => marketSet.add(m)));
+  const markets = [...marketSet];
+
+  // Row builder
+  function rowShell(title, subtitle) {
+    const wrap = document.createElement("div");
+    wrap.className = "border-b border-slate-800 last:border-b-0";
+    wrap.innerHTML = `
+      <div class="px-4 py-3 flex items-center justify-between gap-4">
+        <div>
+          <div class="text-xs text-slate-400">${subtitle || ""}</div>
+          <div class="text-sm font-semibold text-slate-200">${title}</div>
+        </div>
+        <div class="text-[11px] text-slate-400 tabular-nums" data-row-meta></div>
+      </div>
+      <div class="px-4 pb-4">
+        <div class="h-9 w-full rounded-2xl overflow-hidden border border-slate-800 bg-slate-950" data-row-bar></div>
+      </div>
+    `;
+    return wrap;
+  }
+
+  // 1) Quality row
+  {
+    const qRow = rowShell("Calidad (España)", "Tus franjas");
+    const bar = qRow.querySelector("[data-row-bar]");
+    qRow.querySelector("[data-row-meta]").textContent = "24h";
+
+    for (const w of CONFIG.qualityWindows) {
+      const s = hmToMinutes(w.start);
+      const e = (w.end === "24:00") ? 1440 : hmToMinutes(w.end);
+      const widthPct = ((e - s) / 1440) * 100;
+
+      const bg =
+        w.icon.includes("🔥") ? "rgba(251,191,36,0.25)" :
+        w.icon === "🟢" ? "rgba(34,197,94,0.20)" :
+        w.icon === "🟡" ? "rgba(250,204,21,0.18)" :
+        w.icon === "❌" ? "rgba(248,113,113,0.18)" :
+        "rgba(148,163,184,0.12)";
+
+      const seg = document.createElement("div");
+      seg.className = "h-full inline-flex items-center justify-center text-[11px] text-slate-200/80 border-r border-slate-800";
+      seg.style.width = `${widthPct}%`;
+      seg.style.background = bg;
+      seg.title = `${w.start}–${w.end} · ${w.label}`;
+      seg.textContent = w.icon;
+      bar.appendChild(seg);
+    }
+    stack.appendChild(qRow);
+  }
+
+  // 2) Market session rows (in base timeline)
+  for (const mk of markets) {
+    const mkt = CONFIG.marketSessions[mk];
+    const open = isOpenNow(date, mkt);
+
+    const row = rowShell(`${mk} — sesión local ${mkt.start}–${mkt.end}`, `Zona: ${mkt.tz}`);
+    const meta = row.querySelector("[data-row-meta]");
+    const bar = row.querySelector("[data-row-bar]");
+
+    const conv = sessionInBaseMinutesForToday(date, mk);
+    meta.textContent = `España: ${conv.startBaseHM}–${conv.endBaseHM} · ${open ? "ABIERTO" : "CERRADO"}`;
+
+    // draw segments
+    const segs = segmentsFromBaseSession(conv.startBaseM, conv.endBaseM);
+    for (const seg of segs) {
+      const wPct = ((seg.e - seg.s) / 1440) * 100;
+      const leftPct = (seg.s / 1440) * 100;
+
+      const block = document.createElement("div");
+      block.className = `absolute top-0 bottom-0 rounded-2xl border ${open ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-700 bg-slate-900/60"}`;
+      block.style.left = `${leftPct}%`;
+      block.style.width = `${wPct}%`;
+      block.title = `${mk} · local ${mkt.start}–${mkt.end} · España ${conv.startBaseHM}–${conv.endBaseHM}`;
+
+      // bar needs relative positioning
+      bar.classList.add("relative");
+      bar.appendChild(block);
+    }
+
+    stack.appendChild(row);
+  }
+}
+
+function updateNowMarker(date) {
+  const nowHM = getHMInTZ(date, CONFIG.baseTZ);
+  const nowM = hmToMinutes(nowHM);
+  const leftPct = (nowM / 1440) * 100;
+  const marker = document.getElementById("nowMarker");
+  marker.style.left = `calc(${leftPct}% - 1px)`;
+}
+
+function loadSelectedPairs() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (!raw) return new Set(CONFIG.pairs.map(p => p.symbol));
+    const arr = JSON.parse(raw);
+    return new Set(arr);
+  } catch {
+    return new Set(CONFIG.pairs.map(p => p.symbol));
+  }
+}
+
+function saveSelectedPairs(set) {
+  localStorage.setItem(STORE_KEY, JSON.stringify([...set]));
+}
+
+function renderPairFilters(selected) {
+  const wrap = document.getElementById("pairFilters");
+  wrap.innerHTML = "";
+
+  for (const p of CONFIG.pairs) {
+    const chip = document.createElement("label");
+    chip.className = "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 transition cursor-pointer text-sm";
+    chip.innerHTML = `
+      <input type="checkbox" class="accent-emerald-400" ${selected.has(p.symbol) ? "checked" : ""}/>
+      <span class="font-semibold">${p.symbol}</span>
+    `;
+    wrap.appendChild(chip);
+
+    chip.querySelector("input").addEventListener("change", (e) => {
+      if (e.target.checked) selected.add(p.symbol);
+      else selected.delete(p.symbol);
+      saveSelectedPairs(selected);
+      renderPairsGrid(selected);
+      renderTimelineStack(selected);
+    });
+  }
+
+  document.getElementById("selectAllBtn").onclick = () => {
+    CONFIG.pairs.forEach(p => selected.add(p.symbol));
+    saveSelectedPairs(selected);
+    renderPairFilters(selected);
+    renderPairsGrid(selected);
+    renderTimelineStack(selected);
+  };
+
+  document.getElementById("clearAllBtn").onclick = () => {
+    selected.clear();
+    saveSelectedPairs(selected);
+    renderPairFilters(selected);
+    renderPairsGrid(selected);
+    renderTimelineStack(selected);
+  };
+}
+
+function marketPanel(date, marketKey) {
+  const m = CONFIG.marketSessions[marketKey];
+  const open = isOpenNow(date, m);
+
+  const localNow = fmtTimeInTZ(date, m.tz);
+  const baseNow = fmtTimeInTZ(date, CONFIG.baseTZ);
+
+  const conv = sessionInBaseMinutesForToday(date, marketKey);
+
+  const stateCls = open
+    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+    : "border-slate-700 bg-slate-950 text-slate-300";
+
+  return `
+    <div class="rounded-xl border ${stateCls} p-3">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="text-xs text-slate-400">${marketKey}</div>
+          <div class="font-semibold tabular-nums">${localNow}</div>
+          <div class="mt-1 text-[11px] text-slate-300/90">
+            <span class="text-slate-400">Sesión local:</span>
+            <span class="font-semibold">${m.start}–${m.end}</span>
+          </div>
+          <div class="text-[11px] text-slate-300/90">
+            <span class="text-slate-400">En España hoy:</span>
+            <span class="font-semibold tabular-nums">${conv.startBaseHM}–${conv.endBaseHM}</span>
+          </div>
+        </div>
+        <div class="text-right">
+          <div class="text-xs font-bold">${open ? "ABIERTO" : "CERRADO"}</div>
+          <div class="text-[11px] text-slate-500 tabular-nums mt-1">Base: ${baseNow}</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPairsGrid(selectedPairs) {
+  const grid = document.getElementById("pairsGrid");
+  grid.innerHTML = "";
+
+  const date = new Date();
+  const q = getQualityForBase(date);
+  const best = isBestWindow(q);
+
+  const visiblePairs = CONFIG.pairs.filter(p => selectedPairs.has(p.symbol));
+  if (visiblePairs.length === 0) {
+    grid.innerHTML = `
+      <div class="col-span-full border border-slate-800 bg-slate-900 rounded-2xl p-6 text-slate-300">
+        No hay pares seleccionados. Selecciona alguno arriba.
+      </div>
+    `;
+    return;
+  }
+
+  for (const p of visiblePairs) {
+    const anyOpen = p.markets.some(k => isOpenNow(date, CONFIG.marketSessions[k]));
+
+    const card = document.createElement("div");
+    card.className =
+      "rounded-2xl border bg-slate-900 shadow-sm p-5 " +
+      (best ? "border-amber-400/40 ring-1 ring-amber-300/20" : "border-slate-800");
+
+    card.innerHTML = `
+      <div class="flex items-start justify-between gap-4">
+        <div>
+          <div class="text-xs text-slate-400">Par</div>
+          <div class="text-xl font-extrabold tracking-tight">${p.symbol}</div>
+        </div>
+        <div class="text-right">
+          <div class="text-xs text-slate-400">Mercados</div>
+          <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full border ${
+            anyOpen ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200" : "border-slate-700 bg-slate-950 text-slate-300"
+          } ${best ? "animate-pulse" : ""}">
+            <span class="text-sm">${anyOpen ? "✅" : "⏸️"}</span>
+            <span class="text-sm font-semibold">${anyOpen ? "Alguno abierto" : "Todos cerrados"}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-4 grid grid-cols-1 gap-2">
+        ${p.markets.map(k => marketPanel(date, k)).join("")}
+      </div>
+
+      <div class="mt-4 flex items-center justify-between gap-3 border-t border-slate-800 pt-4">
+        <div class="text-sm text-slate-300">
+          <span class="text-slate-400">Calidad ahora (España):</span>
+          <span class="font-semibold">${q.icon} ${q.label}</span>
+        </div>
+        <div class="text-xs text-slate-500 tabular-nums">
+          España: ${fmtTimeInTZ(date, CONFIG.baseTZ)}
+        </div>
+      </div>
+    `;
+    grid.appendChild(card);
+  }
+}
+
+/**
+ * =========================
+ * Tick loop
+ * =========================
+ */
+function tick() {
+  const now = new Date();
+
+  // Base clock
+  document.getElementById("clockBase").textContent = fmtTimeInTZ(now, CONFIG.baseTZ);
+
+  // Quality badge (and best-window pulse)
+  const q = getQualityForBase(now);
+  const best = isBestWindow(q);
+
+  document.getElementById("qualityIcon").textContent = q.icon;
+  document.getElementById("qualityText").textContent = q.label;
+
+  const badge = document.getElementById("qualityBadge");
+  badge.className =
+    "mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full border text-sm " +
+    (best ? "border-amber-400/50 bg-amber-400/10 text-amber-100 animate-pulse" : "border-slate-700 bg-slate-900 text-slate-200");
+
+  updateNowMarker(now);
+
+  // Re-render cards and timeline (small DOM; acceptable at 1s)
+  renderPairsGrid(selectedPairs);
+  renderTimelineStack(selectedPairs);
+}
+
+// init
+const selectedPairs = loadSelectedPairs();
+renderPairFilters(selectedPairs);
+renderPairsGrid(selectedPairs);
+renderTimelineStack(selectedPairs);
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
